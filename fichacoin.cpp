@@ -3,6 +3,8 @@
 // Limite: 21.000.000 de fichas. Roda sem parar até o limite.
 // Melhor versão: salva cada ficha em fichacoin.txt, para a
 // corrente não se perder quando o programa fechar.
+// Carteira: cada ficha minerada vale 1 FCH e cai na carteira
+// do minerador, salva em carteira.txt.
 #include <iostream>
 #include <string>
 #include <vector>
@@ -19,6 +21,18 @@ struct Ficha {
   string hash;
   string hashAnterior; // hash da ficha anterior
 };
+
+struct Carteira {
+  string dono;     // nome do minerador
+  string endereco; // endereço da carteira, ex: FCH-123456789
+  long saldo;      // saldo em FCH
+};
+
+// Salva a carteira no arquivo, para o saldo não se perder
+void salvarCarteira(Carteira c) {
+  ofstream out("carteira.txt");
+  out << c.dono << " " << c.endereco << " " << c.saldo << endl;
+}
 
 string pegarHora() {
   time_t agora = time(nullptr);
@@ -50,6 +64,25 @@ int main() {
     cout << "Corrente carregada: " << corrente.size() << " fichas." << endl;
   }
 
+  // Carteira do minerador: se já existe, carrega; se não, cria uma
+  Carteira carteira;
+  ifstream entradaCarteira("carteira.txt");
+  if (entradaCarteira >> carteira.dono >> carteira.endereco >> carteira.saldo) {
+    cout << "Carteira carregada: " << carteira.endereco
+         << " | Dono: " << carteira.dono
+         << " | Saldo: " << carteira.saldo << " FCH" << endl;
+  } else {
+    cout << "Qual o nome do minerador? ";
+    string dono;
+    if (!(cin >> dono)) dono = "Junior";
+    carteira.dono = dono;
+    carteira.endereco = "FCH-" + calcularHash(0, dono, pegarHora(), "0");
+    carteira.saldo = 0;
+    salvarCarteira(carteira);
+    cout << "Carteira criada: " << carteira.endereco
+         << " | Dono: " << carteira.dono << " | Saldo: 0 FCH" << endl;
+  }
+
   ofstream saida("fichacoin.txt", ios::app);
 
   // Roda sem parar: uma ficha por vez até o limite de 21 milhões
@@ -67,8 +100,13 @@ int main() {
           << f.hash << " " << f.hashAnterior << endl;
     saida.flush();
 
+    // Cada ficha minerada vale 1 FCH e cai na carteira
+    carteira.saldo += 1;
+    salvarCarteira(carteira);
+
     cout << "Criada ficha " << f.id << " as " << f.hora
-         << " hash " << f.hash << endl;
+         << " hash " << f.hash
+         << " | Carteira: " << carteira.saldo << " FCH" << endl;
 
     this_thread::sleep_for(chrono::seconds(1)); // 1 ficha por segundo
   }
