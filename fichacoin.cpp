@@ -5,6 +5,9 @@
 // corrente não se perder quando o programa fechar.
 // Carteira: cada ficha minerada vale 1 FCH e cai na carteira
 // do minerador, salva em carteira.txt.
+// Criptografia: a carteira é guardada criptografada com uma
+// senha. Só quem sabe a senha abre a carteira. É uma cifra
+// simples, de demonstração, no mesmo espírito da tese.
 #include <iostream>
 #include <string>
 #include <vector>
@@ -12,6 +15,7 @@
 #include <thread>
 #include <chrono>
 #include <fstream>
+#include <sstream>
 using namespace std;
 
 struct Ficha {
@@ -28,12 +32,6 @@ struct Carteira {
   long saldo;      // saldo em FCH
 };
 
-// Salva a carteira no arquivo, para o saldo não se perder
-void salvarCarteira(Carteira c) {
-  ofstream out("carteira.txt");
-  out << c.dono << " " << c.endereco << " " << c.saldo << endl;
-}
-
 string pegarHora() {
   time_t agora = time(nullptr);
   char buf[9];
@@ -46,6 +44,54 @@ string calcularHash(int id, string dados, string hora, string hashAnterior) {
   unsigned long h = 5381;
   for (char c : tudo) h = h * 33 + c;
   return to_string(h);
+}
+
+// Chave da senha: o hash da senha vira a chave da cifra
+string chaveDaSenha(string senha) {
+  return calcularHash(0, senha, "carteira", "0");
+}
+
+// Cifra simples (XOR com a chave, saída em hexadecimal)
+string criptografar(string texto, string chave) {
+  const char* hex = "0123456789abcdef";
+  string saida;
+  for (int i = 0; i < (int)texto.size(); i++) {
+    unsigned char x = texto[i] ^ chave[i % chave.size()];
+    saida += hex[x >> 4];
+    saida += hex[x & 15];
+  }
+  return saida;
+}
+
+string descriptografar(string hexTexto, string chave) {
+  auto valorHex = [](char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    return c - 'a' + 10;
+  };
+  string saida;
+  for (int i = 0; i + 1 < (int)hexTexto.size(); i += 2) {
+    unsigned char x = valorHex(hexTexto[i]) * 16 + valorHex(hexTexto[i + 1]);
+    saida += (char)(x ^ chave[(i / 2) % chave.size()]);
+  }
+  return saida;
+}
+
+// Salva a carteira criptografada com a senha
+void salvarCarteira(Carteira c, string senha) {
+  string texto = c.dono + " " + c.endereco + " " + to_string(c.saldo);
+  ofstream out("carteira.txt");
+  out << criptografar(texto, chaveDaSenha(senha)) << endl;
+}
+
+// Abre a carteira com a senha. Devolve false se a senha estiver errada.
+bool carregarCarteira(Carteira &c, string senha) {
+  ifstream in("carteira.txt");
+  string cifrado;
+  if (!(in >> cifrado)) return false;
+  string texto = descriptografar(cifrado, chaveDaSenha(senha));
+  istringstream ss(texto);
+  if (!(ss >> c.dono >> c.endereco >> c.saldo)) return false;
+  return true;
 }
 
 int main() {
@@ -64,21 +110,32 @@ int main() {
     cout << "Corrente carregada: " << corrente.size() << " fichas." << endl;
   }
 
-  // Carteira do minerador: se já existe, carrega; se não, cria uma
+  // Carteira do minerador, protegida por senha
   Carteira carteira;
-  ifstream entradaCarteira("carteira.txt");
-  if (entradaCarteira >> carteira.dono >> carteira.endereco >> carteira.saldo) {
-    cout << "Carteira carregada: " << carteira.endereco
+  string senha;
+  ifstream teste("carteira.txt");
+  bool temCarteira = (bool)teste;
+  teste.close();
+  if (temCarteira) {
+    cout << "Digite a senha da carteira: ";
+    if (!(cin >> senha)) senha = "";
+    if (!carregarCarteira(carteira, senha)) {
+      cout << "Senha errada. Nao foi possivel abrir a carteira." << endl;
+      return 1;
+    }
+    cout << "Carteira aberta: " << carteira.endereco
          << " | Dono: " << carteira.dono
          << " | Saldo: " << carteira.saldo << " FCH" << endl;
   } else {
     cout << "Qual o nome do minerador? ";
     string dono;
     if (!(cin >> dono)) dono = "Junior";
+    cout << "Crie uma senha para a carteira: ";
+    if (!(cin >> senha)) senha = "fichacoin";
     carteira.dono = dono;
     carteira.endereco = "FCH-" + calcularHash(0, dono, pegarHora(), "0");
     carteira.saldo = 0;
-    salvarCarteira(carteira);
+    salvarCarteira(carteira, senha);
     cout << "Carteira criada: " << carteira.endereco
          << " | Dono: " << carteira.dono << " | Saldo: 0 FCH" << endl;
   }
@@ -102,7 +159,7 @@ int main() {
 
     // Cada ficha minerada vale 1 FCH e cai na carteira
     carteira.saldo += 1;
-    salvarCarteira(carteira);
+    salvarCarteira(carteira, senha);
 
     cout << "Criada ficha " << f.id << " as " << f.hora
          << " hash " << f.hash
