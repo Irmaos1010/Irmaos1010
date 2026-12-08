@@ -8,6 +8,8 @@
 // Criptografia: a carteira é guardada criptografada com uma
 // senha. Só quem sabe a senha abre a carteira. É uma cifra
 // simples, de demonstração, no mesmo espírito da tese.
+// Transferência: dá pra mandar FCH de uma carteira pra outra.
+// A transferência vira uma ficha na corrente, ligada por hash.
 #include <iostream>
 #include <string>
 #include <vector>
@@ -94,11 +96,48 @@ bool carregarCarteira(Carteira &c, string senha) {
   return true;
 }
 
+bool temCarteira() {
+  ifstream teste("carteira.txt");
+  return (bool)teste;
+}
+
+// Pede a senha e abre a carteira que já existe
+bool abrirCarteiraExistente(Carteira &c, string &senha) {
+  cout << "Digite a senha da carteira: ";
+  if (!(cin >> senha)) senha = "";
+  if (!carregarCarteira(c, senha)) {
+    cout << "Senha errada. Nao foi possivel abrir a carteira." << endl;
+    return false;
+  }
+  return true;
+}
+
+// Cria uma carteira nova com nome e senha
+void criarCarteira(Carteira &c, string &senha) {
+  cout << "Qual o nome do minerador? ";
+  string dono;
+  if (!(cin >> dono)) dono = "Junior";
+  cout << "Crie uma senha para a carteira: ";
+  if (!(cin >> senha)) senha = "fichacoin";
+  c.dono = dono;
+  c.endereco = "FCH-" + calcularHash(0, dono, pegarHora(), "0");
+  c.saldo = 0;
+  salvarCarteira(c, senha);
+  cout << "Carteira criada: " << c.endereco
+       << " | Dono: " << c.dono << " | Saldo: 0 FCH" << endl;
+}
+
 int main() {
   vector<Ficha> corrente;
   const int LIMITE = 21000000;
 
-  cout << "FichaCoin (FCH) — minerando fichas sem parar..." << endl;
+  cout << "FichaCoin (FCH) — A Tese das Fichas" << endl;
+  cout << "O que você quer fazer?" << endl;
+  cout << "1 - Minerar" << endl;
+  cout << "2 - Transferir FCH" << endl;
+  cout << "3 - Ver saldo da carteira" << endl;
+  int opcao;
+  if (!(cin >> opcao)) opcao = 1;
 
   // Carrega a corrente salva, se já existir
   ifstream entrada("fichacoin.txt");
@@ -110,39 +149,91 @@ int main() {
     cout << "Corrente carregada: " << corrente.size() << " fichas." << endl;
   }
 
-  // Carteira do minerador, protegida por senha
+  // Ver saldo da carteira
+  if (opcao == 3) {
+    if (!temCarteira()) {
+      cout << "Você ainda não tem carteira. Minere primeiro para criar uma." << endl;
+      return 0;
+    }
+    Carteira carteira;
+    string senha;
+    if (!abrirCarteiraExistente(carteira, senha)) return 1;
+    cout << "Carteira: " << carteira.endereco
+         << " | Dono: " << carteira.dono
+         << " | Saldo: " << carteira.saldo << " FCH" << endl;
+    return 0;
+  }
+
+  // Transferir FCH para outra carteira
+  if (opcao == 2) {
+    if (!temCarteira()) {
+      cout << "Você ainda não tem carteira. Minere primeiro para criar uma." << endl;
+      return 0;
+    }
+    Carteira carteira;
+    string senha;
+    if (!abrirCarteiraExistente(carteira, senha)) return 1;
+    cout << "Carteira aberta: " << carteira.endereco
+         << " | Saldo: " << carteira.saldo << " FCH" << endl;
+    cout << "Endereço de destino (FCH-...): ";
+    string destino;
+    if (!(cin >> destino)) destino = "";
+    cout << "Quantos FCH? ";
+    long valor;
+    if (!(cin >> valor)) valor = 0;
+    if (valor <= 0) {
+      cout << "Valor inválido." << endl;
+      return 0;
+    }
+    if (valor > carteira.saldo) {
+      cout << "Saldo insuficiente. Você tem " << carteira.saldo << " FCH." << endl;
+      return 0;
+    }
+    if (destino == carteira.endereco) {
+      cout << "Não dá pra transferir pra você mesmo." << endl;
+      return 0;
+    }
+    if (destino.rfind("FCH-", 0) != 0) {
+      cout << "Endereço inválido. Tem que começar com FCH-." << endl;
+      return 0;
+    }
+
+    // A transferência vira uma ficha na corrente, ligada por hash
+    Ficha t;
+    t.id = corrente.size() + 1;
+    t.dados = "Transf:" + to_string(valor) + ":para:" + destino;
+    t.hora = pegarHora();
+    t.hashAnterior = corrente.empty() ? "0" : corrente.back().hash;
+    t.hash = calcularHash(t.id, t.dados, t.hora, t.hashAnterior);
+    corrente.push_back(t);
+    ofstream saidaTransf("fichacoin.txt", ios::app);
+    saidaTransf << t.id << " " << t.dados << " " << t.hora << " "
+                << t.hash << " " << t.hashAnterior << endl;
+
+    carteira.saldo -= valor;
+    salvarCarteira(carteira, senha);
+    cout << "Transferência feita! " << valor << " FCH para " << destino << endl;
+    cout << "Ficha " << t.id << " registrada na corrente, hash " << t.hash << endl;
+    cout << "Novo saldo: " << carteira.saldo << " FCH" << endl;
+    return 0;
+  }
+
+  // Minerar: roda sem parar, uma ficha por vez até o limite
+  cout << "FichaCoin (FCH) — minerando fichas sem parar..." << endl;
+
   Carteira carteira;
   string senha;
-  ifstream teste("carteira.txt");
-  bool temCarteira = (bool)teste;
-  teste.close();
-  if (temCarteira) {
-    cout << "Digite a senha da carteira: ";
-    if (!(cin >> senha)) senha = "";
-    if (!carregarCarteira(carteira, senha)) {
-      cout << "Senha errada. Nao foi possivel abrir a carteira." << endl;
-      return 1;
-    }
-    cout << "Carteira aberta: " << carteira.endereco
+  if (temCarteira()) {
+    if (!abrirCarteiraExistente(carteira, senha)) return 1;
+    cout << "Carteira carregada: " << carteira.endereco
          << " | Dono: " << carteira.dono
          << " | Saldo: " << carteira.saldo << " FCH" << endl;
   } else {
-    cout << "Qual o nome do minerador? ";
-    string dono;
-    if (!(cin >> dono)) dono = "Junior";
-    cout << "Crie uma senha para a carteira: ";
-    if (!(cin >> senha)) senha = "fichacoin";
-    carteira.dono = dono;
-    carteira.endereco = "FCH-" + calcularHash(0, dono, pegarHora(), "0");
-    carteira.saldo = 0;
-    salvarCarteira(carteira, senha);
-    cout << "Carteira criada: " << carteira.endereco
-         << " | Dono: " << carteira.dono << " | Saldo: 0 FCH" << endl;
+    criarCarteira(carteira, senha);
   }
 
   ofstream saida("fichacoin.txt", ios::app);
 
-  // Roda sem parar: uma ficha por vez até o limite de 21 milhões
   while (corrente.size() < LIMITE) {
     Ficha f;
     f.id = corrente.size() + 1;
