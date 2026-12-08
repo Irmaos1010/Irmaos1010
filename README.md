@@ -6,7 +6,8 @@ FichaCoin é uma moeda digital de demonstração criada por Junior a partir da t
 
 - **Mineração**: cria uma ficha por segundo, ligada por hash à anterior, até 21.000.000 de fichas.
 - **Recompensa**: cada ficha minerada paga 50 FCH no começo, e a recompensa cai pela metade a cada 2 anos (50, 25, 12, 6, 3, 1, 0), igual ao Bitcoin.
-- **Carteira**: cada minerador tem um endereço (ex: `FCH-599b56242bb23ea455b1685d762b812ef00bd4950b15eaa9a4be0e06a4f67057`) e um saldo em FCH, salvo em `carteira.txt`.
+- **Segurança pós-quântica**: os hashes são SHA-512 duplo, que continua forte mesmo contra um computador quântico.
+- **Carteira**: cada minerador tem um endereço (ex: `FCH-adb0da38632c325719c22b6bbc8d1bb346534808f2e0ce397656a8224bce15ba1951f2de4b248b7d4a061a3f2deb5a27c7cb47c54ba43415ccc2aec2ac37564e`) e um saldo em FCH, salvo em `carteira.txt`.
 - **Criptografia**: a carteira é guardada criptografada com uma senha. Sem a senha, ela não abre.
 - **Transferência**: dá pra mandar FCH de uma carteira pra outra, e a transferência vira uma ficha na corrente, ligada por hash.
 
