@@ -3,8 +3,10 @@
 // Limite: 21.000.000 de fichas. Roda sem parar até o limite.
 // Melhor versão: salva cada ficha em fichacoin.txt, para a
 // corrente não se perder quando o programa fechar.
-// Carteira: cada ficha minerada vale 1 FCH e cai na carteira
+// Carteira: cada ficha minerada vale 50 FCH e cai na carteira
 // do minerador, salva em carteira.txt.
+// Recompensa: começa em 50 FCH por ficha e cai pela metade
+// a cada 2 anos (50, 25, 12, 6, 3, 1, 0), igual ao Bitcoin.
 // Criptografia: a carteira é guardada criptografada com uma
 // senha. Só quem sabe a senha abre a carteira. É uma cifra
 // simples, de demonstração, no mesmo espírito da tese.
@@ -128,6 +130,25 @@ string calcularHash(int id, string dados, string hora, string hashAnterior) {
 // Chave da senha: o hash da senha vira a chave da cifra
 string chaveDaSenha(string senha) {
   return calcularHash(0, senha, "carteira", "0");
+}
+
+// Recompensa da mineração: começa em 50 FCH por ficha e cai
+// pela metade a cada 2 anos (730 dias), contando da gênese,
+// 07/12/2026, dia do lançamento. Igual ao Bitcoin.
+long recompensaAtual() {
+  struct tm genese = {};
+  genese.tm_year = 2026 - 1900;
+  genese.tm_mon = 11; // dezembro
+  genese.tm_mday = 7;
+  genese.tm_isdst = -1;
+  time_t tGenese = mktime(&genese);
+  time_t agora = time(nullptr);
+  double dias = difftime(agora, tGenese) / 86400.0;
+  int epoca = (int)(dias / 730.0);
+  if (epoca < 0) epoca = 0;
+  long recompensa = 50;
+  for (int i = 0; i < epoca && recompensa > 0; i++) recompensa /= 2;
+  return recompensa;
 }
 
 // Cifra simples (XOR com a chave, saída em hexadecimal)
@@ -314,6 +335,8 @@ int main() {
 
   // Minerar: roda sem parar, uma ficha por vez até o limite
   cout << "FichaCoin (FCH) — minerando fichas sem parar..." << endl;
+  cout << "Recompensa atual: " << recompensaAtual()
+       << " FCH por ficha (cai pela metade a cada 2 anos)." << endl;
 
   Carteira carteira;
   string senha;
@@ -342,12 +365,14 @@ int main() {
           << f.hash << " " << f.hashAnterior << endl;
     saida.flush();
 
-    // Cada ficha minerada vale 1 FCH e cai na carteira
-    carteira.saldo += 1;
+    // Cada ficha minerada paga a recompensa atual e cai na carteira
+    long recompensa = recompensaAtual();
+    carteira.saldo += recompensa;
     salvarCarteira(carteira, senha);
 
     cout << "Criada ficha " << f.id << " as " << f.hora
          << " hash " << f.hash
+         << " | +" << recompensa << " FCH"
          << " | Carteira: " << carteira.saldo << " FCH" << endl;
 
     this_thread::sleep_for(chrono::seconds(1)); // 1 ficha por segundo
