@@ -13,6 +13,7 @@ FichaCoin é uma moeda digital de demonstração criada por Junior a partir da t
 - **Transferência**: dá pra mandar FCH de uma carteira pra outra, e a transferência vira uma ficha na corrente, ligada por hash.
 - **Corrente fechada**: só a carteira do dono, quem minerou a primeira ficha, pode minerar na corrente. Outra carteira tentando minerar é recusada, e ficha minerada por outro endereço quebra a validação ao abrir.
 - **Assinaturas digitais baseadas em hash (Winternitz/WOTS)**: usando só o SHA-512, resistentes a computador quântico na mesma família do SHRINCS. A semente secreta fica na carteira; cada assinatura usa uma chave de uso único e revela a próxima chave pública. Toda transferência é assinada, e na mineração uma ficha de conferência a cada 100 fichas (checkpoint) é assinada, ancorando todas as anteriores. A conferência ao abrir verifica também as assinaturas: assinatura adulterada ou feita com outra chave quebra a corrente.
+- **Rede entre computadores**: um nó serve a corrente (menu `4`, porta 21021) e outro sincroniza com ele (menu `5`), recebendo só as fichas que faltam e conferindo tudo — hashes, ligações, dono e assinaturas — antes de gravar. Corrente divergente ou ficha adulterada é recusada. Um computador conferindo o outro, como na tese.
 
 ## Como rodar
 
@@ -26,6 +27,8 @@ No menu, escolha:
 - `1` — Minerar
 - `2` — Transferir FCH
 - `3` — Ver saldo da carteira
+- `4` — Servir a rede (outros nós sincronizam com este)
+- `5` — Sincronizar com outro computador
 
 As fichas mineradas ficam salvas em `fichacoin.txt` e a carteira em `carteira.txt`. Se fechar e abrir de novo, o programa carrega a corrente e a carteira e continua de onde parou.
 
