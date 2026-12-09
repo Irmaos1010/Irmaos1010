@@ -29,7 +29,10 @@
 // faltam e conferindo tudo — hashes, ligações, dono e
 // assinaturas — antes de gravar. Corrente divergente ou
 // ficha adulterada é recusada. Um computador conferindo o
-// outro, como na tese.
+// outro, como na tese. Os nós guardam os endereços que
+// conhecem em nos.txt e trocam esses endereços entre si;
+// com nós-semente no código, igual aos seeds do Bitcoin, o
+// programa encontra a rede sozinho.
 // Hash: SHA-512 duplo (FIPS 180-4), com margem extra
 // contra força bruta quântica.
 // Segurança: ao abrir, o programa confere a corrente
@@ -53,6 +56,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
 using namespace std;
 
 struct Ficha {
@@ -576,10 +581,75 @@ bool lerLinha(int sock, string &buffer, string &linha) {
   }
 }
 
+// Nós-semente: endereços de nós públicos conhecidos, dentro
+// do programa, igual aos seeds do Bitcoin. Quando houver um
+// nó público da FichaCoin, o endereço dele entra aqui e todo
+// programa novo encontra a rede sozinho.
+vector<string> NOS_SEMENTE = {
+    // "203.0.113.10:21021",
+};
+
+// Nós conhecidos ficam guardados em nos.txt, um "ip:porta"
+// por linha, e os nós trocam esses endereços entre si.
+vector<string> carregarNos() {
+  vector<string> nos;
+  ifstream entrada("nos.txt");
+  string linha;
+  while (entrada >> linha) nos.push_back(linha);
+  return nos;
+}
+
+void guardarNo(string endereco) {
+  vector<string> nos = carregarNos();
+  for (int i = 0; i < (int)nos.size(); i++)
+    if (nos[i] == endereco) return;
+  ofstream out("nos.txt", ios::app);
+  out << endereco << endl;
+}
+
+// Conecta com prazo: nó fora do ar não trava o programa
+int conectarComPrazo(string ip, int porta, int segundos) {
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in endereco{};
+  endereco.sin_family = AF_INET;
+  endereco.sin_port = htons(porta);
+  if (inet_pton(AF_INET, ip.c_str(), &endereco.sin_addr) != 1) {
+    close(sock);
+    return -1;
+  }
+  int flags = fcntl(sock, F_GETFL, 0);
+  fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+  int r = connect(sock, (sockaddr *)&endereco, sizeof(endereco));
+  if (r < 0 && errno == EINPROGRESS) {
+    fd_set escrita;
+    FD_ZERO(&escrita);
+    FD_SET(sock, &escrita);
+    timeval prazo{segundos, 0};
+    if (select(sock + 1, nullptr, &escrita, nullptr, &prazo) <= 0) {
+      close(sock);
+      return -1;
+    }
+    int erro = 0;
+    socklen_t tam = sizeof(erro);
+    getsockopt(sock, SOL_SOCKET, SO_ERROR, &erro, &tam);
+    if (erro != 0) {
+      close(sock);
+      return -1;
+    }
+  } else if (r < 0) {
+    close(sock);
+    return -1;
+  }
+  fcntl(sock, F_SETFL, flags);
+  return sock;
+}
+
 // Opção 4: fica escutando e serve a corrente para outros nós.
-// Cada nó pede SINCRONIZAR <altura> <hash da ponta> e recebe
-// só as fichas que faltam. Se a ponta dele não bate com a
-// nossa na mesma altura, as correntes divergiram: recusa.
+// Cada nó pede SINCRONIZAR <altura> <hash da ponta> <porta
+// dele> e recebe só as fichas que faltam. Se a ponta dele não
+// bate com a nossa na mesma altura, as correntes divergiram:
+// recusa. Com o comando NOS, o nó recebe os endereços que
+// conhecemos — é assim que a rede se apresenta.
 void servirRede() {
   string entrada;
   cout << "Porta para escutar [" << PORTA_PADRAO << "]: ";
@@ -600,66 +670,72 @@ void servirRede() {
   cout << "Servindo a rede na porta " << porta
        << ". Outro computador pode sincronizar com este nó." << endl;
   while (true) {
-    int cliente = accept(servidor, nullptr, nullptr);
+    sockaddr_in clienteEndereco{};
+    socklen_t tamCliente = sizeof(clienteEndereco);
+    int cliente = accept(servidor, (sockaddr *)&clienteEndereco,
+                         &tamCliente);
     if (cliente < 0) continue;
+    char ipCliente[INET_ADDRSTRLEN] = "";
+    inet_ntop(AF_INET, &clienteEndereco.sin_addr, ipCliente,
+              sizeof(ipCliente));
     string buffer, linha;
-    if (lerLinha(cliente, buffer, linha)) {
+    while (lerLinha(cliente, buffer, linha)) {
       istringstream ss(linha);
-      string comando, hashPonta;
-      long altura = 0;
-      ss >> comando >> altura >> hashPonta;
-      // Relê a corrente a cada nó: fichas mineradas por outro
-      // processo entram na resposta
-      vector<Ficha> corrente = carregarCorrente();
-      if (comando != "SINCRONIZAR") {
-        enviarTudo(cliente, "ERRO comando desconhecido\n");
-      } else if (altura < 0 || altura > (long)corrente.size() ||
-                 (altura > 0 && corrente[altura - 1].hash != hashPonta)) {
-        enviarTudo(cliente, "DIVERGENCIA\n");
-        cout << "Nó com corrente divergente recusado." << endl;
-      } else {
-        long enviadas = 0;
-        for (long i = altura; i < (long)corrente.size(); i++) {
-          Ficha &f = corrente[i];
-          enviarTudo(cliente,
-                     "FICHA " + to_string(f.id) + " " + f.dados + " " +
-                         f.hora + " " + f.hash + " " + f.hashAnterior +
-                         "\n");
-          enviadas++;
+      string comando;
+      ss >> comando;
+      if (comando == "SINCRONIZAR") {
+        string hashPonta;
+        long altura = 0;
+        int portaDele = 0;
+        ss >> altura >> hashPonta >> portaDele;
+        // Quem sincroniza e também serve entra na nossa lista
+        if (portaDele > 0)
+          guardarNo(string(ipCliente) + ":" + to_string(portaDele));
+        // Relê a corrente a cada pedido: fichas mineradas por
+        // outro processo entram na resposta
+        vector<Ficha> corrente = carregarCorrente();
+        if (altura < 0 || altura > (long)corrente.size() ||
+            (altura > 0 && corrente[altura - 1].hash != hashPonta)) {
+          enviarTudo(cliente, "DIVERGENCIA\n");
+          cout << "Nó com corrente divergente recusado." << endl;
+        } else {
+          long enviadas = 0;
+          for (long i = altura; i < (long)corrente.size(); i++) {
+            Ficha &f = corrente[i];
+            enviarTudo(cliente,
+                       "FICHA " + to_string(f.id) + " " + f.dados + " " +
+                           f.hora + " " + f.hash + " " + f.hashAnterior +
+                           "\n");
+            enviadas++;
+          }
+          enviarTudo(cliente, "FIM " + to_string(corrente.size()) + "\n");
+          cout << "Nó sincronizou: " << enviadas << " fichas enviadas."
+               << endl;
         }
-        enviarTudo(cliente, "FIM " + to_string(corrente.size()) + "\n");
-        cout << "Nó sincronizou: " << enviadas << " fichas enviadas."
-             << endl;
+      } else if (comando == "NOS") {
+        vector<string> nos = carregarNos();
+        for (int i = 0; i < (int)nos.size(); i++)
+          enviarTudo(cliente, "NO " + nos[i] + "\n");
+        enviarTudo(cliente, "FIM " + to_string(nos.size()) + "\n");
+      } else {
+        enviarTudo(cliente, "ERRO comando desconhecido\n");
+        break;
       }
     }
     close(cliente);
   }
 }
 
-// Opção 5: conecta num outro nó, recebe as fichas que faltam,
-// confere a corrente inteira com elas e só então grava.
-void sincronizarRede() {
-  string ip, entrada;
-  cout << "IP do outro computador [127.0.0.1]: ";
-  getline(cin, ip);
-  if (ip.empty()) ip = "127.0.0.1";
-  cout << "Porta [" << PORTA_PADRAO << "]: ";
-  getline(cin, entrada);
-  int porta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in endereco{};
-  endereco.sin_family = AF_INET;
-  endereco.sin_port = htons(porta);
-  inet_pton(AF_INET, ip.c_str(), &endereco.sin_addr);
-  if (connect(sock, (sockaddr *)&endereco, sizeof(endereco)) < 0) {
-    cout << "Não consegui conectar em " << ip << ":" << porta << "."
-         << endl;
-    return;
-  }
+// Sincroniza com um nó: recebe as fichas que faltam, confere
+// a corrente inteira com elas e só então grava. Depois pede
+// os endereços que ele conhece e guarda na nossa lista.
+bool sincronizarComNo(string ip, int porta, int minhaPorta) {
+  int sock = conectarComPrazo(ip, porta, 3);
+  if (sock < 0) return false;
   vector<Ficha> corrente = carregarCorrente();
   string hashPonta = corrente.empty() ? "0" : corrente.back().hash;
   enviarTudo(sock, "SINCRONIZAR " + to_string(corrente.size()) + " " +
-                       hashPonta + "\n");
+                       hashPonta + " " + to_string(minhaPorta) + "\n");
   string buffer, linha;
   vector<Ficha> novas;
   bool fim = false;
@@ -679,42 +755,106 @@ void sincronizarRede() {
               "ficha na ponta. Sincronização recusada."
            << endl;
       close(sock);
-      return;
+      return false;
+    } else {
+      break;
+    }
+  }
+  if (!fim) {
+    cout << "A conexão caiu no meio da sincronização. "
+            "Nada foi gravado."
+         << endl;
+    close(sock);
+    return false;
+  }
+  if (!novas.empty()) {
+    // Um computador conferindo o outro: só grava se a corrente
+    // completa, com as fichas novas, passar na conferência
+    vector<Ficha> completa = corrente;
+    completa.insert(completa.end(), novas.begin(), novas.end());
+    int fichaQuebrada = 0;
+    if (!validarCorrente(completa, fichaQuebrada)) {
+      cout << "Fichas recebidas não conferem (ficha " << fichaQuebrada
+           << "). Nada foi gravado." << endl;
+      close(sock);
+      return false;
+    }
+    ofstream out("fichacoin.txt", ios::app);
+    for (int i = 0; i < (int)novas.size(); i++) {
+      Ficha &f = novas[i];
+      out << f.id << " " << f.dados << " " << f.hora << " " << f.hash
+          << " " << f.hashAnterior << endl;
+    }
+    cout << "Sincronizado com " << ip << ":" << porta << ": "
+         << novas.size()
+         << " fichas novas recebidas e conferidas. Corrente com "
+         << completa.size() << " fichas." << endl;
+  } else {
+    cout << "Já estava sincronizado com " << ip << ":" << porta << ": "
+         << corrente.size() << " fichas." << endl;
+  }
+  guardarNo(ip + ":" + to_string(porta));
+  // Troca de endereços: pede os nós que ele conhece
+  enviarTudo(sock, "NOS\n");
+  int aprendidos = 0;
+  while (lerLinha(sock, buffer, linha)) {
+    istringstream ss(linha);
+    string comando, enderecoNo;
+    ss >> comando >> enderecoNo;
+    if (comando == "NO") {
+      vector<string> antes = carregarNos();
+      guardarNo(enderecoNo);
+      if ((int)carregarNos().size() > (int)antes.size()) aprendidos++;
     } else {
       break;
     }
   }
   close(sock);
-  if (!fim) {
-    cout << "A conexão caiu no meio da sincronização. "
-            "Nada foi gravado."
+  if (aprendidos > 0)
+    cout << "Aprendi " << aprendidos
+         << " endereço(s) de nós novos com ele." << endl;
+  return true;
+}
+
+// Opção 5: sincroniza com outro computador. Com IP digitado,
+// conecta nele; só com Enter, procura sozinho nos nós
+// conhecidos e nos nós-semente, igual ao Bitcoin.
+void sincronizarRede() {
+  string ip, entrada;
+  cout << "IP do outro computador [Enter = procurar na rede]: ";
+  getline(cin, ip);
+  cout << "Sua porta de escuta [" << PORTA_PADRAO
+       << ", 0 = não sirvo]: ";
+  getline(cin, entrada);
+  int minhaPorta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
+  if (!ip.empty()) {
+    cout << "Porta dele [" << PORTA_PADRAO << "]: ";
+    getline(cin, entrada);
+    int porta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
+    if (!sincronizarComNo(ip, porta, minhaPorta))
+      cout << "Não consegui sincronizar com " << ip << ":" << porta
+           << "." << endl;
+    return;
+  }
+  vector<string> candidatos = carregarNos();
+  for (int i = 0; i < (int)NOS_SEMENTE.size(); i++)
+    candidatos.push_back(NOS_SEMENTE[i]);
+  if (candidatos.empty()) {
+    cout << "Ainda não conheço nenhum nó. Sincronize uma vez "
+            "digitando o IP de um nó, ou espere um nó-semente "
+            "público entrar no programa."
          << endl;
     return;
   }
-  if (novas.empty()) {
-    cout << "Já estava sincronizado: " << corrente.size() << " fichas."
-         << endl;
-    return;
+  for (int i = 0; i < (int)candidatos.size(); i++) {
+    size_t pos = candidatos[i].rfind(':');
+    if (pos == string::npos) continue;
+    string ipNo = candidatos[i].substr(0, pos);
+    int portaNo = stoi(candidatos[i].substr(pos + 1));
+    cout << "Tentando nó " << candidatos[i] << "..." << endl;
+    if (sincronizarComNo(ipNo, portaNo, minhaPorta)) return;
   }
-  // Um computador conferindo o outro: só grava se a corrente
-  // completa, com as fichas novas, passar na conferência
-  vector<Ficha> completa = corrente;
-  completa.insert(completa.end(), novas.begin(), novas.end());
-  int fichaQuebrada = 0;
-  if (!validarCorrente(completa, fichaQuebrada)) {
-    cout << "Fichas recebidas não conferem (ficha " << fichaQuebrada
-         << "). Nada foi gravado." << endl;
-    return;
-  }
-  ofstream out("fichacoin.txt", ios::app);
-  for (int i = 0; i < (int)novas.size(); i++) {
-    Ficha &f = novas[i];
-    out << f.id << " " << f.dados << " " << f.hora << " " << f.hash
-        << " " << f.hashAnterior << endl;
-  }
-  cout << "Sincronizado: " << novas.size()
-       << " fichas novas recebidas e conferidas. Corrente com "
-       << completa.size() << " fichas." << endl;
+  cout << "Nenhum nó conhecido respondeu." << endl;
 }
 
 int main() {
