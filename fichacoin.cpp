@@ -24,6 +24,12 @@
 // conferência a cada 100 fichas (checkpoint) é assinada,
 // ancorando todas as anteriores. A conferência ao abrir
 // verifica também as assinaturas.
+// Rede: um nó pode servir a corrente (opção 4) e outro pode
+// sincronizar com ele (opção 5), recebendo só as fichas que
+// faltam e conferindo tudo — hashes, ligações, dono e
+// assinaturas — antes de gravar. Corrente divergente ou
+// ficha adulterada é recusada. Um computador conferindo o
+// outro, como na tese.
 // Hash: SHA-512 duplo (FIPS 180-4), com margem extra
 // contra força bruta quântica.
 // Segurança: ao abrir, o programa confere a corrente
@@ -43,6 +49,10 @@
 #include <sstream>
 #include <cstdint>
 #include <random>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 using namespace std;
 
 struct Ficha {
@@ -525,6 +535,188 @@ bool validarCorrente(vector<Ficha> &corrente, int &fichaQuebrada) {
   return true;
 }
 
+// Carrega a corrente salva em fichacoin.txt
+vector<Ficha> carregarCorrente() {
+  vector<Ficha> corrente;
+  ifstream entrada("fichacoin.txt");
+  Ficha f;
+  while (entrada >> f.id >> f.dados >> f.hora >> f.hash >> f.hashAnterior)
+    corrente.push_back(f);
+  return corrente;
+}
+
+// ----- Rede entre computadores -----
+
+const int PORTA_PADRAO = 21021;
+
+bool enviarTudo(int sock, string texto) {
+  size_t enviado = 0;
+  while (enviado < texto.size()) {
+    ssize_t n = send(sock, texto.data() + enviado,
+                     texto.size() - enviado, 0);
+    if (n <= 0) return false;
+    enviado += n;
+  }
+  return true;
+}
+
+// Lê uma linha (até o \n) do socket, guardando o resto no buffer
+bool lerLinha(int sock, string &buffer, string &linha) {
+  while (true) {
+    size_t pos = buffer.find('\n');
+    if (pos != string::npos) {
+      linha = buffer.substr(0, pos);
+      buffer.erase(0, pos + 1);
+      return true;
+    }
+    char tmp[8192];
+    ssize_t n = recv(sock, tmp, sizeof(tmp), 0);
+    if (n <= 0) return false;
+    buffer.append(tmp, n);
+  }
+}
+
+// Opção 4: fica escutando e serve a corrente para outros nós.
+// Cada nó pede SINCRONIZAR <altura> <hash da ponta> e recebe
+// só as fichas que faltam. Se a ponta dele não bate com a
+// nossa na mesma altura, as correntes divergiram: recusa.
+void servirRede() {
+  string entrada;
+  cout << "Porta para escutar [" << PORTA_PADRAO << "]: ";
+  getline(cin, entrada);
+  int porta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
+  int servidor = socket(AF_INET, SOCK_STREAM, 0);
+  int sim = 1;
+  setsockopt(servidor, SOL_SOCKET, SO_REUSEADDR, &sim, sizeof(sim));
+  sockaddr_in endereco{};
+  endereco.sin_family = AF_INET;
+  endereco.sin_addr.s_addr = INADDR_ANY;
+  endereco.sin_port = htons(porta);
+  if (bind(servidor, (sockaddr *)&endereco, sizeof(endereco)) < 0 ||
+      listen(servidor, 5) < 0) {
+    cout << "Não consegui escutar na porta " << porta << "." << endl;
+    return;
+  }
+  cout << "Servindo a rede na porta " << porta
+       << ". Outro computador pode sincronizar com este nó." << endl;
+  while (true) {
+    int cliente = accept(servidor, nullptr, nullptr);
+    if (cliente < 0) continue;
+    string buffer, linha;
+    if (lerLinha(cliente, buffer, linha)) {
+      istringstream ss(linha);
+      string comando, hashPonta;
+      long altura = 0;
+      ss >> comando >> altura >> hashPonta;
+      // Relê a corrente a cada nó: fichas mineradas por outro
+      // processo entram na resposta
+      vector<Ficha> corrente = carregarCorrente();
+      if (comando != "SINCRONIZAR") {
+        enviarTudo(cliente, "ERRO comando desconhecido\n");
+      } else if (altura < 0 || altura > (long)corrente.size() ||
+                 (altura > 0 && corrente[altura - 1].hash != hashPonta)) {
+        enviarTudo(cliente, "DIVERGENCIA\n");
+        cout << "Nó com corrente divergente recusado." << endl;
+      } else {
+        long enviadas = 0;
+        for (long i = altura; i < (long)corrente.size(); i++) {
+          Ficha &f = corrente[i];
+          enviarTudo(cliente,
+                     "FICHA " + to_string(f.id) + " " + f.dados + " " +
+                         f.hora + " " + f.hash + " " + f.hashAnterior +
+                         "\n");
+          enviadas++;
+        }
+        enviarTudo(cliente, "FIM " + to_string(corrente.size()) + "\n");
+        cout << "Nó sincronizou: " << enviadas << " fichas enviadas."
+             << endl;
+      }
+    }
+    close(cliente);
+  }
+}
+
+// Opção 5: conecta num outro nó, recebe as fichas que faltam,
+// confere a corrente inteira com elas e só então grava.
+void sincronizarRede() {
+  string ip, entrada;
+  cout << "IP do outro computador [127.0.0.1]: ";
+  getline(cin, ip);
+  if (ip.empty()) ip = "127.0.0.1";
+  cout << "Porta [" << PORTA_PADRAO << "]: ";
+  getline(cin, entrada);
+  int porta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in endereco{};
+  endereco.sin_family = AF_INET;
+  endereco.sin_port = htons(porta);
+  inet_pton(AF_INET, ip.c_str(), &endereco.sin_addr);
+  if (connect(sock, (sockaddr *)&endereco, sizeof(endereco)) < 0) {
+    cout << "Não consegui conectar em " << ip << ":" << porta << "."
+         << endl;
+    return;
+  }
+  vector<Ficha> corrente = carregarCorrente();
+  string hashPonta = corrente.empty() ? "0" : corrente.back().hash;
+  enviarTudo(sock, "SINCRONIZAR " + to_string(corrente.size()) + " " +
+                       hashPonta + "\n");
+  string buffer, linha;
+  vector<Ficha> novas;
+  bool fim = false;
+  while (lerLinha(sock, buffer, linha)) {
+    istringstream ss(linha);
+    string comando;
+    ss >> comando;
+    if (comando == "FICHA") {
+      Ficha f;
+      ss >> f.id >> f.dados >> f.hora >> f.hash >> f.hashAnterior;
+      novas.push_back(f);
+    } else if (comando == "FIM") {
+      fim = true;
+      break;
+    } else if (comando == "DIVERGENCIA") {
+      cout << "As correntes divergiram: o outro nó não tem a mesma "
+              "ficha na ponta. Sincronização recusada."
+           << endl;
+      close(sock);
+      return;
+    } else {
+      break;
+    }
+  }
+  close(sock);
+  if (!fim) {
+    cout << "A conexão caiu no meio da sincronização. "
+            "Nada foi gravado."
+         << endl;
+    return;
+  }
+  if (novas.empty()) {
+    cout << "Já estava sincronizado: " << corrente.size() << " fichas."
+         << endl;
+    return;
+  }
+  // Um computador conferindo o outro: só grava se a corrente
+  // completa, com as fichas novas, passar na conferência
+  vector<Ficha> completa = corrente;
+  completa.insert(completa.end(), novas.begin(), novas.end());
+  int fichaQuebrada = 0;
+  if (!validarCorrente(completa, fichaQuebrada)) {
+    cout << "Fichas recebidas não conferem (ficha " << fichaQuebrada
+         << "). Nada foi gravado." << endl;
+    return;
+  }
+  ofstream out("fichacoin.txt", ios::app);
+  for (int i = 0; i < (int)novas.size(); i++) {
+    Ficha &f = novas[i];
+    out << f.id << " " << f.dados << " " << f.hora << " " << f.hash
+        << " " << f.hashAnterior << endl;
+  }
+  cout << "Sincronizado: " << novas.size()
+       << " fichas novas recebidas e conferidas. Corrente com "
+       << completa.size() << " fichas." << endl;
+}
+
 int main() {
   vector<Ficha> corrente;
   const int LIMITE = 21000000;
@@ -534,16 +726,15 @@ int main() {
   cout << "1 - Minerar" << endl;
   cout << "2 - Transferir FCH" << endl;
   cout << "3 - Ver saldo da carteira" << endl;
+  cout << "4 - Servir a rede (outros nós sincronizam com este)" << endl;
+  cout << "5 - Sincronizar com outro computador" << endl;
   int opcao;
   if (!(cin >> opcao)) opcao = 1;
+  cin.ignore(); // consome o Enter depois do número
 
   // Carrega a corrente salva, se já existir
-  ifstream entrada("fichacoin.txt");
-  if (entrada) {
-    Ficha f;
-    while (entrada >> f.id >> f.dados >> f.hora >> f.hash >> f.hashAnterior) {
-      corrente.push_back(f);
-    }
+  corrente = carregarCorrente();
+  if (!corrente.empty()) {
     cout << "Corrente carregada: " << corrente.size() << " fichas." << endl;
     // Corrente antiga, com SHA-256, não vale mais
     for (int i = 0; i < (int)corrente.size(); i++) {
@@ -568,6 +759,16 @@ int main() {
     }
     if (!corrente.empty())
       cout << "Corrente validada: hashes e ligações conferem." << endl;
+  }
+
+  // Rede entre computadores
+  if (opcao == 4) {
+    servirRede();
+    return 0;
+  }
+  if (opcao == 5) {
+    sincronizarRede();
+    return 0;
   }
 
   // Ver saldo da carteira
