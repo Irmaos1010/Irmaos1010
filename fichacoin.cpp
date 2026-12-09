@@ -12,7 +12,13 @@
 // simples, de demonstração, no mesmo espírito da tese.
 // Transferência: dá pra mandar FCH de uma carteira pra outra.
 // A transferência vira uma ficha na corrente, ligada por hash.
-// Hash: SHA-512 duplo, pós-quântico (FIPS 180-4).
+// Hash: SHA-512 duplo (FIPS 180-4), com margem extra
+// contra força bruta quântica.
+// Segurança: ao abrir, o programa confere a corrente
+// inteira (o hash de cada ficha e a ligação com a
+// anterior) e recusa rodar se algo foi adulterado.
+// A carteira tem um código de verificação: se mexerem
+// no arquivo dela, ela não abre.
 // Atenção: correntes antigas, com SHA-256, não valem
 // mais. Apague fichacoin.txt e carteira.txt para recomeçar.
 #include <iostream>
@@ -188,21 +194,56 @@ string descriptografar(string hexTexto, string chave) {
   return saida;
 }
 
-// Salva a carteira criptografada com a senha
+// Um hash SHA-512 tem 128 caracteres hexadecimais
+bool ehHashSHA512(string h) {
+  if (h.size() != 128) return false;
+  for (char c : h)
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  return true;
+}
+
+// Endereço válido: FCH- seguido do hash de 128 caracteres
+bool enderecoValido(string e) {
+  return e.size() == 132 && e.rfind("FCH-", 0) == 0 &&
+         ehHashSHA512(e.substr(4));
+}
+
+// Código de verificação da carteira: amarra dono, endereço,
+// saldo e senha. Se mexerem no arquivo, o código não bate.
+string codigoVerificacao(Carteira c, string senha) {
+  return calcularHash(0, c.dono + c.endereco + to_string(c.saldo),
+                      "integridade", senha);
+}
+
+// Salva a carteira criptografada com a senha, com o código
+// de verificação junto, pra detectar adulteração
 void salvarCarteira(Carteira c, string senha) {
-  string texto = c.dono + " " + c.endereco + " " + to_string(c.saldo);
+  string texto = c.dono + " " + c.endereco + " " + to_string(c.saldo) +
+                 " " + codigoVerificacao(c, senha);
   ofstream out("carteira.txt");
   out << criptografar(texto, chaveDaSenha(senha)) << endl;
 }
 
-// Abre a carteira com a senha. Devolve false se a senha estiver errada.
+// Abre a carteira com a senha. Devolve false se a senha estiver
+// errada ou se o arquivo tiver sido adulterado.
 bool carregarCarteira(Carteira &c, string senha) {
   ifstream in("carteira.txt");
   string cifrado;
   if (!(in >> cifrado)) return false;
   string texto = descriptografar(cifrado, chaveDaSenha(senha));
   istringstream ss(texto);
+  string verificacao;
   if (!(ss >> c.dono >> c.endereco >> c.saldo)) return false;
+  if (!enderecoValido(c.endereco)) return false;
+  if (ss >> verificacao) {
+    // Carteira nova: o código de verificação tem que bater
+    if (verificacao != codigoVerificacao(c, senha)) return false;
+  } else {
+    // Carteira antiga, sem código: aceita uma vez e já
+    // regrava com o código de verificação
+    salvarCarteira(c, senha);
+    cout << "Carteira antiga atualizada com código de verificação." << endl;
+  }
   return true;
 }
 
@@ -216,7 +257,8 @@ bool abrirCarteiraExistente(Carteira &c, string &senha) {
   cout << "Digite a senha da carteira: ";
   if (!(cin >> senha)) senha = "";
   if (!carregarCarteira(c, senha)) {
-    cout << "Senha errada. Nao foi possivel abrir a carteira." << endl;
+    cout << "Senha errada ou carteira adulterada. "
+            "Nao foi possivel abrir a carteira." << endl;
     return false;
   }
   return true;
@@ -237,11 +279,22 @@ void criarCarteira(Carteira &c, string &senha) {
        << " | Dono: " << c.dono << " | Saldo: 0 FCH" << endl;
 }
 
-// Um hash SHA-512 tem 128 caracteres hexadecimais
-bool ehHashSHA512(string h) {
-  if (h.size() != 128) return false;
-  for (char c : h)
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+// Confere a corrente inteira: id em ordem, cada ficha ligada
+// na anterior e o hash recalculado batendo com o guardado.
+// Se algo foi adulterado, devolve false e diz qual ficha quebrou.
+bool validarCorrente(vector<Ficha> &corrente, int &fichaQuebrada) {
+  for (int i = 0; i < (int)corrente.size(); i++) {
+    string anteriorEsperado = (i == 0) ? "0" : corrente[i - 1].hash;
+    string hashEsperado = calcularHash(corrente[i].id, corrente[i].dados,
+                                       corrente[i].hora,
+                                       corrente[i].hashAnterior);
+    if (corrente[i].id != i + 1 ||
+        corrente[i].hashAnterior != anteriorEsperado ||
+        hashEsperado != corrente[i].hash) {
+      fichaQuebrada = corrente[i].id;
+      return false;
+    }
+  }
   return true;
 }
 
@@ -274,6 +327,19 @@ int main() {
         return 1;
       }
     }
+    // Confere a corrente inteira antes de usar: se alguém
+    // adulterou fichacoin.txt, o programa recusa rodar
+    int fichaQuebrada = 0;
+    if (!validarCorrente(corrente, fichaQuebrada)) {
+      cout << "Corrente quebrada na ficha " << fichaQuebrada
+           << ": o hash não confere. Alguém adulterou fichacoin.txt."
+           << endl;
+      cout << "O programa não vai continuar sobre uma corrente quebrada."
+           << endl;
+      return 1;
+    }
+    if (!corrente.empty())
+      cout << "Corrente validada: hashes e ligações conferem." << endl;
   }
 
   // Ver saldo da carteira
@@ -391,14 +457,8 @@ int main() {
   }
 
   // Valida a corrente no fim: se alguém mudou algo, o hash não bate
-  bool valida = true;
-  for (int i = 0; i < (int)corrente.size(); i++) {
-    string esperado = calcularHash(corrente[i].id, corrente[i].dados,
-                                   corrente[i].hora, corrente[i].hashAnterior);
-    if (esperado != corrente[i].hash) valida = false;
-    if (i > 0 && corrente[i].hashAnterior != corrente[i-1].hash)
-      valida = false;
-  }
+  int fichaQuebrada = 0;
+  bool valida = validarCorrente(corrente, fichaQuebrada);
 
   cout << (valida ? "Corrente valida!" : "Corrente quebrada!") << endl;
   cout << "Total: " << corrente.size()
