@@ -12,6 +12,18 @@
 // simples, de demonstração, no mesmo espírito da tese.
 // Transferência: dá pra mandar FCH de uma carteira pra outra.
 // A transferência vira uma ficha na corrente, ligada por hash.
+// Corrente fechada: só a carteira do dono, quem minerou a
+// primeira ficha, pode minerar nesta corrente. Outra
+// carteira tentando minerar é recusada.
+// Assinaturas digitais baseadas em hash (Winternitz/WOTS),
+// usando só o SHA-512, resistentes a computador quântico
+// na mesma família do SHRINCS. Cada assinatura usa uma
+// chave de uso único derivada da semente secreta guardada
+// na carteira e revela a próxima chave pública. Toda
+// transferência é assinada, e na mineração uma ficha de
+// conferência a cada 100 fichas (checkpoint) é assinada,
+// ancorando todas as anteriores. A conferência ao abrir
+// verifica também as assinaturas.
 // Hash: SHA-512 duplo (FIPS 180-4), com margem extra
 // contra força bruta quântica.
 // Segurança: ao abrir, o programa confere a corrente
@@ -30,6 +42,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstdint>
+#include <random>
 using namespace std;
 
 struct Ficha {
@@ -44,6 +57,7 @@ struct Carteira {
   string dono;     // nome do minerador
   string endereco; // endereço da carteira, ex: FCH-abc123...
   long saldo;      // saldo em FCH
+  string semente;  // segredo de assinatura (hex), fica só na carteira
 };
 
 string pegarHora() {
@@ -194,6 +208,127 @@ string descriptografar(string hexTexto, string chave) {
   return saida;
 }
 
+// Bytes para hexadecimal e de volta
+string paraHex(const string& bytes) {
+  const char* hex = "0123456789abcdef";
+  string saida;
+  for (unsigned char c : bytes) {
+    saida += hex[c >> 4];
+    saida += hex[c & 15];
+  }
+  return saida;
+}
+
+string deHex(const string& hexTexto) {
+  if (hexTexto.size() % 2 != 0) return "";
+  string saida;
+  for (int i = 0; i + 1 < (int)hexTexto.size(); i += 2) {
+    auto valor = [](char c) {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      return -1;
+    };
+    int alto = valor(hexTexto[i]);
+    int baixo = valor(hexTexto[i + 1]);
+    if (alto < 0 || baixo < 0) return "";
+    saida += (char)(alto * 16 + baixo);
+  }
+  return saida;
+}
+
+// Hash de 32 bytes para as cadeias da assinatura
+string hash32(const string& entrada) {
+  return sha512Bytes(entrada).substr(0, 32);
+}
+
+// Semente secreta de assinatura: 32 bytes aleatórios
+string gerarSemente() {
+  random_device rd;
+  string bytes;
+  for (int i = 0; i < 32; i++) bytes += (char)(rd() & 0xff);
+  return paraHex(bytes);
+}
+
+// Assinatura Winternitz (WOTS): 67 cadeias de hash — 64 do
+// resumo da ficha (32 bytes, um valor 0-15 por metade de
+// byte) e 3 da soma de conferência. Cada chave assina uma
+// única vez; a próxima chave pública vai revelada na ficha.
+const int CADEIAS_WOTS = 67;
+#ifndef INTERVALO_CHECKPOINT
+#define INTERVALO_CHECKPOINT 100
+#endif
+
+vector<string> chavesSecretasWOTS(string sementeHex, long contador) {
+  string semente = deHex(sementeHex);
+  vector<string> sk;
+  for (int i = 0; i < CADEIAS_WOTS; i++)
+    sk.push_back(hash32(semente + ":" + to_string(contador) + ":" +
+                        to_string(i)));
+  return sk;
+}
+
+string avancarCadeia(string valor, int passos) {
+  for (int i = 0; i < passos; i++) valor = hash32(valor);
+  return valor;
+}
+
+// Os 67 valores (0-15) que a assinatura cobre
+vector<int> valoresAssinados(string conteudo) {
+  string resumo = hash32(conteudo);
+  vector<int> v;
+  int soma = 0;
+  for (int i = 0; i < 32; i++) {
+    int alto = (unsigned char)resumo[i] >> 4;
+    int baixo = (unsigned char)resumo[i] & 15;
+    v.push_back(alto);
+    v.push_back(baixo);
+    soma += (15 - alto) + (15 - baixo);
+  }
+  v.push_back((soma >> 8) & 15);
+  v.push_back((soma >> 4) & 15);
+  v.push_back(soma & 15);
+  return v;
+}
+
+string chavePublicaWOTS(string sementeHex, long contador) {
+  vector<string> sk = chavesSecretasWOTS(sementeHex, contador);
+  string pub;
+  for (int i = 0; i < CADEIAS_WOTS; i++) pub += avancarCadeia(sk[i], 15);
+  return paraHex(pub);
+}
+
+string assinarWOTS(string sementeHex, long contador, string conteudo) {
+  vector<string> sk = chavesSecretasWOTS(sementeHex, contador);
+  vector<int> v = valoresAssinados(conteudo);
+  string sig;
+  for (int i = 0; i < CADEIAS_WOTS; i++) sig += avancarCadeia(sk[i], v[i]);
+  return paraHex(sig);
+}
+
+bool verificarWOTS(string chavePublicaHex, string assinaturaHex,
+                   string conteudo) {
+  string pub = deHex(chavePublicaHex);
+  string sig = deHex(assinaturaHex);
+  if ((int)pub.size() != CADEIAS_WOTS * 32) return false;
+  if ((int)sig.size() != CADEIAS_WOTS * 32) return false;
+  vector<int> v = valoresAssinados(conteudo);
+  for (int i = 0; i < CADEIAS_WOTS; i++) {
+    string calc = avancarCadeia(sig.substr(i * 32, 32), 15 - v[i]);
+    if (calc != pub.substr(i * 32, 32)) return false;
+  }
+  return true;
+}
+
+// Lê um campo ":marcador:valor" dos dados da ficha
+string extrairCampo(string dados, string marcador) {
+  size_t pos = dados.find(marcador);
+  if (pos == string::npos) return "";
+  size_t inicio = pos + marcador.size();
+  size_t fim = dados.find(':', inicio);
+  return dados.substr(inicio,
+                      fim == string::npos ? string::npos : fim - inicio);
+}
+
 // Um hash SHA-512 tem 128 caracteres hexadecimais
 bool ehHashSHA512(string h) {
   if (h.size() != 128) return false;
@@ -209,23 +344,28 @@ bool enderecoValido(string e) {
 }
 
 // Código de verificação da carteira: amarra dono, endereço,
-// saldo e senha. Se mexerem no arquivo, o código não bate.
+// saldo, semente de assinatura e senha. Se mexerem no
+// arquivo, o código não bate. Carteira antiga, sem semente,
+// confere com a semente vazia, igual à fórmula anterior.
 string codigoVerificacao(Carteira c, string senha) {
-  return calcularHash(0, c.dono + c.endereco + to_string(c.saldo),
+  return calcularHash(0, c.dono + c.endereco + to_string(c.saldo) +
+                             c.semente,
                       "integridade", senha);
 }
 
 // Salva a carteira criptografada com a senha, com o código
-// de verificação junto, pra detectar adulteração
+// de verificação e a semente de assinatura junto
 void salvarCarteira(Carteira c, string senha) {
   string texto = c.dono + " " + c.endereco + " " + to_string(c.saldo) +
-                 " " + codigoVerificacao(c, senha);
+                 " " + codigoVerificacao(c, senha) + " " + c.semente;
   ofstream out("carteira.txt");
   out << criptografar(texto, chaveDaSenha(senha)) << endl;
 }
 
 // Abre a carteira com a senha. Devolve false se a senha estiver
-// errada ou se o arquivo tiver sido adulterado.
+// errada ou se o arquivo tiver sido adulterado. Carteira
+// antiga ganha código de verificação e semente de assinatura
+// na primeira abertura, sem perder o saldo.
 bool carregarCarteira(Carteira &c, string senha) {
   ifstream in("carteira.txt");
   string cifrado;
@@ -233,16 +373,25 @@ bool carregarCarteira(Carteira &c, string senha) {
   string texto = descriptografar(cifrado, chaveDaSenha(senha));
   istringstream ss(texto);
   string verificacao;
+  c.semente = "";
   if (!(ss >> c.dono >> c.endereco >> c.saldo)) return false;
   if (!enderecoValido(c.endereco)) return false;
   if (ss >> verificacao) {
-    // Carteira nova: o código de verificação tem que bater
+    ss >> c.semente; // pode não existir em carteira antiga
+    if (!c.semente.empty() &&
+        (c.semente.size() != 64 || deHex(c.semente).size() != 32))
+      return false;
     if (verificacao != codigoVerificacao(c, senha)) return false;
+    if (c.semente.empty()) {
+      c.semente = gerarSemente();
+      salvarCarteira(c, senha);
+      cout << "Carteira atualizada com chave de assinatura." << endl;
+    }
   } else {
-    // Carteira antiga, sem código: aceita uma vez e já
-    // regrava com o código de verificação
+    c.semente = gerarSemente();
     salvarCarteira(c, senha);
-    cout << "Carteira antiga atualizada com código de verificação." << endl;
+    cout << "Carteira antiga atualizada com código de verificação "
+            "e chave de assinatura." << endl;
   }
   return true;
 }
@@ -274,15 +423,54 @@ void criarCarteira(Carteira &c, string &senha) {
   c.dono = dono;
   c.endereco = "FCH-" + calcularHash(0, dono, pegarHora(), "0");
   c.saldo = 0;
+  c.semente = gerarSemente();
   salvarCarteira(c, senha);
   cout << "Carteira criada: " << c.endereco
        << " | Dono: " << c.dono << " | Saldo: 0 FCH" << endl;
 }
 
+// Dono da corrente: o endereço de quem minerou a primeira
+// ficha. Vazio se a corrente ainda não tem dono (corrente
+// nova ou antiga, de antes da trava do dono).
+string donoDaCorrente(vector<Ficha> &corrente) {
+  for (int i = 0; i < (int)corrente.size(); i++) {
+    string minerador = extrairCampo(corrente[i].dados, ":minerador:");
+    if (!minerador.empty()) return minerador;
+  }
+  return "";
+}
+
+// Quantas assinaturas a corrente já tem. É o contador da
+// próxima chave de uso único: contar da corrente evita
+// reusar uma chave se a carteira for restaurada de cópia.
+long contarAssinaturas(vector<Ficha> &corrente) {
+  long n = 0;
+  for (int i = 0; i < (int)corrente.size(); i++)
+    if (corrente[i].dados.find(":assinatura:") != string::npos) n++;
+  return n;
+}
+
+// Assina a ficha com a próxima chave de uso único da carteira.
+// A primeira assinatura da corrente registra a chave pública
+// do dono; toda assinatura revela a próxima chave pública.
+void assinarFicha(Ficha &f, Carteira &carteira, vector<Ficha> &corrente) {
+  long contador = contarAssinaturas(corrente);
+  string conteudo = to_string(f.id) + f.dados + f.hora + f.hashAnterior;
+  string assinatura = assinarWOTS(carteira.semente, contador, conteudo);
+  string proxima = chavePublicaWOTS(carteira.semente, contador + 1);
+  if (contador == 0)
+    f.dados += ":chave:" + chavePublicaWOTS(carteira.semente, 0);
+  f.dados += ":assinatura:" + assinatura + ":proximaChave:" + proxima;
+}
+
 // Confere a corrente inteira: id em ordem, cada ficha ligada
-// na anterior e o hash recalculado batendo com o guardado.
+// na anterior, o hash recalculado batendo com o guardado,
+// todas as fichas mineradas pelo dono da corrente e cada
+// assinatura válida na cadeia de chaves do dono.
 // Se algo foi adulterado, devolve false e diz qual ficha quebrou.
 bool validarCorrente(vector<Ficha> &corrente, int &fichaQuebrada) {
+  string dono = "";
+  string chaveAtual = "";
   for (int i = 0; i < (int)corrente.size(); i++) {
     string anteriorEsperado = (i == 0) ? "0" : corrente[i - 1].hash;
     string hashEsperado = calcularHash(corrente[i].id, corrente[i].dados,
@@ -293,6 +481,45 @@ bool validarCorrente(vector<Ficha> &corrente, int &fichaQuebrada) {
         hashEsperado != corrente[i].hash) {
       fichaQuebrada = corrente[i].id;
       return false;
+    }
+    // Corrente fechada: só o dono minera. Ficha minerada por
+    // outro endereço quebra a corrente.
+    string minerador = extrairCampo(corrente[i].dados, ":minerador:");
+    if (!minerador.empty()) {
+      if (dono.empty()) dono = minerador;
+      else if (minerador != dono) {
+        fichaQuebrada = corrente[i].id;
+        return false;
+      }
+    }
+    // Assinatura: a primeira registra a chave pública do dono;
+    // cada uma confere na chave atual e revela a próxima.
+    string assinatura = extrairCampo(corrente[i].dados, ":assinatura:");
+    if (!assinatura.empty()) {
+      string chave = extrairCampo(corrente[i].dados, ":chave:");
+      if (chaveAtual.empty()) {
+        if (chave.empty()) {
+          fichaQuebrada = corrente[i].id;
+          return false;
+        }
+        chaveAtual = chave;
+      }
+      size_t corte = corrente[i].dados.find(":chave:");
+      size_t corte2 = corrente[i].dados.find(":assinatura:");
+      if (corte == string::npos || corte2 < corte) corte = corte2;
+      string dadosBase = corrente[i].dados.substr(0, corte);
+      string conteudo = to_string(corrente[i].id) + dadosBase +
+                        corrente[i].hora + corrente[i].hashAnterior;
+      if (!verificarWOTS(chaveAtual, assinatura, conteudo)) {
+        fichaQuebrada = corrente[i].id;
+        return false;
+      }
+      string proxima = extrairCampo(corrente[i].dados, ":proximaChave:");
+      if (proxima.empty()) {
+        fichaQuebrada = corrente[i].id;
+        return false;
+      }
+      chaveAtual = proxima;
     }
   }
   return true;
@@ -332,7 +559,8 @@ int main() {
     int fichaQuebrada = 0;
     if (!validarCorrente(corrente, fichaQuebrada)) {
       cout << "Corrente quebrada na ficha " << fichaQuebrada
-           << ": o hash não confere. Alguém adulterou fichacoin.txt."
+           << ": hash, minerador ou assinatura não confere. "
+              "Alguém adulterou fichacoin.txt."
            << endl;
       cout << "O programa não vai continuar sobre uma corrente quebrada."
            << endl;
@@ -391,12 +619,14 @@ int main() {
       return 0;
     }
 
-    // A transferência vira uma ficha na corrente, ligada por hash
+    // A transferência vira uma ficha na corrente, ligada por
+    // hash e assinada pela chave do dono da carteira
     Ficha t;
     t.id = corrente.size() + 1;
     t.dados = "Transf:" + to_string(valor) + ":para:" + destino;
     t.hora = pegarHora();
     t.hashAnterior = corrente.empty() ? "0" : corrente.back().hash;
+    assinarFicha(t, carteira, corrente);
     t.hash = calcularHash(t.id, t.dados, t.hora, t.hashAnterior);
     corrente.push_back(t);
     ofstream saidaTransf("fichacoin.txt", ios::app);
@@ -405,7 +635,8 @@ int main() {
 
     carteira.saldo -= valor;
     salvarCarteira(carteira, senha);
-    cout << "Transferência feita! " << valor << " FCH para " << destino << endl;
+    cout << "Transferência feita e assinada! " << valor << " FCH para "
+         << destino << endl;
     cout << "Ficha " << t.id << " registrada na corrente, hash " << t.hash << endl;
     cout << "Novo saldo: " << carteira.saldo << " FCH" << endl;
     return 0;
@@ -427,14 +658,34 @@ int main() {
     criarCarteira(carteira, senha);
   }
 
+  // Corrente fechada: só a carteira do dono minera aqui
+  string dono = donoDaCorrente(corrente);
+  if (!dono.empty() && carteira.endereco != dono) {
+    cout << "Esta corrente é fechada: só o dono pode minerar nela."
+         << endl;
+    cout << "Dono da corrente: " << dono << endl;
+    cout << "Sua carteira: " << carteira.endereco << endl;
+    return 1;
+  }
+  if (dono.empty())
+    cout << "Sua carteira é a dona desta corrente: "
+            "só ela minera aqui." << endl;
+  else
+    cout << "Corrente fechada do dono: só a sua carteira minera aqui."
+         << endl;
+
   ofstream saida("fichacoin.txt", ios::app);
 
   while (corrente.size() < LIMITE) {
     Ficha f;
     f.id = corrente.size() + 1;
-    f.dados = "Ficha" + to_string(f.id);
+    f.dados = "Ficha" + to_string(f.id) + ":minerador:" + carteira.endereco;
     f.hora = pegarHora();
     f.hashAnterior = corrente.empty() ? "0" : corrente.back().hash;
+    // Checkpoint assinado: a primeira ficha e uma a cada
+    // INTERVALO_CHECKPOINT fichas levam a assinatura do dono
+    bool checkpoint = (f.id == 1 || f.id % INTERVALO_CHECKPOINT == 0);
+    if (checkpoint) assinarFicha(f, carteira, corrente);
     f.hash = calcularHash(f.id, f.dados, f.hora, f.hashAnterior);
     corrente.push_back(f);
 
@@ -451,7 +702,8 @@ int main() {
     cout << "Criada ficha " << f.id << " as " << f.hora
          << " hash " << f.hash
          << " | +" << recompensa << " FCH"
-         << " | Carteira: " << carteira.saldo << " FCH" << endl;
+         << " | Carteira: " << carteira.saldo << " FCH"
+         << (checkpoint ? " | checkpoint assinado" : "") << endl;
 
     this_thread::sleep_for(chrono::seconds(1)); // 1 ficha por segundo
   }
