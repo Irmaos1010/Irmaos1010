@@ -32,7 +32,9 @@
 // outro, como na tese. Os nós guardam os endereços que
 // conhecem em nos.txt e trocam esses endereços entre si;
 // com nós-semente no código, igual aos seeds do Bitcoin, o
-// programa encontra a rede sozinho.
+// programa encontra a rede sozinho. Ficha nova minerada ou
+// de transferência é anunciada na hora pros nós conhecidos
+// (propagação ao vivo), e quem recebe confere e repassa.
 // Hash: SHA-512 duplo (FIPS 180-4), com margem extra
 // contra força bruta quântica.
 // Segurança: ao abrir, o programa confere a corrente
@@ -52,12 +54,20 @@
 #include <sstream>
 #include <cstdint>
 #include <random>
+// Rede: Winsock no Windows, sockets POSIX em Linux e Mac
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#endif
 using namespace std;
 
 struct Ficha {
@@ -554,11 +564,29 @@ vector<Ficha> carregarCorrente() {
 
 const int PORTA_PADRAO = 21021;
 
-bool enviarTudo(int sock, string texto) {
+// Tipo do socket e diferenças entre Windows e POSIX
+#ifdef _WIN32
+using Socket = SOCKET;
+const Socket SOCKET_INVALIDO = INVALID_SOCKET;
+using TamanhoEndereco = int;
+void fecharSocket(Socket s) { closesocket(s); }
+bool iniciarRede() {
+  WSADATA dados;
+  return WSAStartup(MAKEWORD(2, 2), &dados) == 0;
+}
+#else
+using Socket = int;
+const Socket SOCKET_INVALIDO = -1;
+using TamanhoEndereco = socklen_t;
+void fecharSocket(Socket s) { close(s); }
+bool iniciarRede() { return true; }
+#endif
+
+bool enviarTudo(Socket sock, string texto) {
   size_t enviado = 0;
   while (enviado < texto.size()) {
-    ssize_t n = send(sock, texto.data() + enviado,
-                     texto.size() - enviado, 0);
+    int n = send(sock, texto.data() + enviado,
+                 (int)(texto.size() - enviado), 0);
     if (n <= 0) return false;
     enviado += n;
   }
@@ -566,7 +594,7 @@ bool enviarTudo(int sock, string texto) {
 }
 
 // Lê uma linha (até o \n) do socket, guardando o resto no buffer
-bool lerLinha(int sock, string &buffer, string &linha) {
+bool lerLinha(Socket sock, string &buffer, string &linha) {
   while (true) {
     size_t pos = buffer.find('\n');
     if (pos != string::npos) {
@@ -575,7 +603,7 @@ bool lerLinha(int sock, string &buffer, string &linha) {
       return true;
     }
     char tmp[8192];
-    ssize_t n = recv(sock, tmp, sizeof(tmp), 0);
+    int n = recv(sock, tmp, sizeof(tmp), 0);
     if (n <= 0) return false;
     buffer.append(tmp, n);
   }
@@ -608,40 +636,80 @@ void guardarNo(string endereco) {
 }
 
 // Conecta com prazo: nó fora do ar não trava o programa
-int conectarComPrazo(string ip, int porta, int segundos) {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
+Socket conectarComPrazo(string ip, int porta, int segundos) {
+  Socket sock = socket(AF_INET, SOCK_STREAM, 0);
+  if (sock == SOCKET_INVALIDO) return SOCKET_INVALIDO;
   sockaddr_in endereco{};
   endereco.sin_family = AF_INET;
   endereco.sin_port = htons(porta);
   if (inet_pton(AF_INET, ip.c_str(), &endereco.sin_addr) != 1) {
-    close(sock);
-    return -1;
+    fecharSocket(sock);
+    return SOCKET_INVALIDO;
   }
+#ifdef _WIN32
+  u_long naoBloqueia = 1;
+  ioctlsocket(sock, FIONBIO, &naoBloqueia);
+#else
   int flags = fcntl(sock, F_GETFL, 0);
   fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#endif
   int r = connect(sock, (sockaddr *)&endereco, sizeof(endereco));
-  if (r < 0 && errno == EINPROGRESS) {
+#ifdef _WIN32
+  bool emAndamento = (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK);
+#else
+  bool emAndamento = (r < 0 && errno == EINPROGRESS);
+#endif
+  if (emAndamento) {
     fd_set escrita;
     FD_ZERO(&escrita);
     FD_SET(sock, &escrita);
     timeval prazo{segundos, 0};
-    if (select(sock + 1, nullptr, &escrita, nullptr, &prazo) <= 0) {
-      close(sock);
-      return -1;
+    if (select((int)sock + 1, nullptr, &escrita, nullptr, &prazo) <= 0) {
+      fecharSocket(sock);
+      return SOCKET_INVALIDO;
     }
     int erro = 0;
-    socklen_t tam = sizeof(erro);
-    getsockopt(sock, SOL_SOCKET, SO_ERROR, &erro, &tam);
+    TamanhoEndereco tam = sizeof(erro);
+    getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&erro, &tam);
     if (erro != 0) {
-      close(sock);
-      return -1;
+      fecharSocket(sock);
+      return SOCKET_INVALIDO;
     }
   } else if (r < 0) {
-    close(sock);
-    return -1;
+    fecharSocket(sock);
+    return SOCKET_INVALIDO;
   }
+#ifdef _WIN32
+  naoBloqueia = 0;
+  ioctlsocket(sock, FIONBIO, &naoBloqueia);
+#else
   fcntl(sock, F_SETFL, flags);
+#endif
   return sock;
+}
+
+// Propagação ao vivo: anuncia uma ficha nova para os nós
+// conhecidos, na hora que ela nasce. Quem recebe confere e
+// repassa pros nós dele. Devolve quantos nós aceitaram.
+int anunciarFicha(Ficha f, int minhaPorta, string exceto = "") {
+  vector<string> nos = carregarNos();
+  int aceitas = 0;
+  for (int i = 0; i < (int)nos.size(); i++) {
+    if (nos[i] == exceto) continue;
+    size_t pos = nos[i].rfind(':');
+    if (pos == string::npos) continue;
+    string ipNo = nos[i].substr(0, pos);
+    int portaNo = stoi(nos[i].substr(pos + 1));
+    Socket sock = conectarComPrazo(ipNo, portaNo, 1);
+    if (sock == SOCKET_INVALIDO) continue;
+    enviarTudo(sock, "FICHA_NOVA " + to_string(minhaPorta) + " " +
+                         to_string(f.id) + " " + f.dados + " " + f.hora +
+                         " " + f.hash + " " + f.hashAnterior + "\n");
+    string buffer, resposta;
+    if (lerLinha(sock, buffer, resposta) && resposta == "OK") aceitas++;
+    fecharSocket(sock);
+  }
+  return aceitas;
 }
 
 // Opção 4: fica escutando e serve a corrente para outros nós.
@@ -655,9 +723,10 @@ void servirRede() {
   cout << "Porta para escutar [" << PORTA_PADRAO << "]: ";
   getline(cin, entrada);
   int porta = entrada.empty() ? PORTA_PADRAO : stoi(entrada);
-  int servidor = socket(AF_INET, SOCK_STREAM, 0);
+  Socket servidor = socket(AF_INET, SOCK_STREAM, 0);
   int sim = 1;
-  setsockopt(servidor, SOL_SOCKET, SO_REUSEADDR, &sim, sizeof(sim));
+  setsockopt(servidor, SOL_SOCKET, SO_REUSEADDR, (char *)&sim,
+             sizeof(sim));
   sockaddr_in endereco{};
   endereco.sin_family = AF_INET;
   endereco.sin_addr.s_addr = INADDR_ANY;
@@ -671,10 +740,10 @@ void servirRede() {
        << ". Outro computador pode sincronizar com este nó." << endl;
   while (true) {
     sockaddr_in clienteEndereco{};
-    socklen_t tamCliente = sizeof(clienteEndereco);
-    int cliente = accept(servidor, (sockaddr *)&clienteEndereco,
-                         &tamCliente);
-    if (cliente < 0) continue;
+    TamanhoEndereco tamCliente = sizeof(clienteEndereco);
+    Socket cliente = accept(servidor, (sockaddr *)&clienteEndereco,
+                            &tamCliente);
+    if (cliente == SOCKET_INVALIDO) continue;
     char ipCliente[INET_ADDRSTRLEN] = "";
     inet_ntop(AF_INET, &clienteEndereco.sin_addr, ipCliente,
               sizeof(ipCliente));
@@ -717,12 +786,52 @@ void servirRede() {
         for (int i = 0; i < (int)nos.size(); i++)
           enviarTudo(cliente, "NO " + nos[i] + "\n");
         enviarTudo(cliente, "FIM " + to_string(nos.size()) + "\n");
+      } else if (comando == "FICHA_NOVA") {
+        // Propagação ao vivo: ficha nova chegando de outro nó.
+        // Só entra se for a próxima da corrente e conferir tudo.
+        int portaDele = 0;
+        Ficha f;
+        ss >> portaDele >> f.id >> f.dados >> f.hora >> f.hash >>
+            f.hashAnterior;
+        if (portaDele > 0)
+          guardarNo(string(ipCliente) + ":" + to_string(portaDele));
+        vector<Ficha> corrente = carregarCorrente();
+        if (f.id <= (int)corrente.size() &&
+            corrente[f.id - 1].hash == f.hash) {
+          enviarTudo(cliente, "OK\n"); // já tínhamos essa ficha
+        } else if (f.id == (int)corrente.size() + 1) {
+          vector<Ficha> completa = corrente;
+          completa.push_back(f);
+          int fichaQuebrada = 0;
+          if (validarCorrente(completa, fichaQuebrada)) {
+            ofstream out("fichacoin.txt", ios::app);
+            out << f.id << " " << f.dados << " " << f.hora << " "
+                << f.hash << " " << f.hashAnterior << endl;
+            enviarTudo(cliente, "OK\n");
+            cout << "Ficha " << f.id
+                 << " recebida pela rede e conferida." << endl;
+            // Repassa pros outros nós que conhecemos
+            string remetente = portaDele > 0
+                ? string(ipCliente) + ":" + to_string(portaDele)
+                : "";
+            anunciarFicha(f, porta, remetente);
+          } else {
+            enviarTudo(cliente, "RECUSADA\n");
+            cout << "Ficha " << f.id
+                 << " recusada: não confere." << endl;
+          }
+        } else {
+          // Falta ficha anterior ou a corrente divergiu
+          enviarTudo(cliente, "RECUSADA\n");
+          cout << "Ficha " << f.id << " recusada: corrente local com "
+               << corrente.size() << " fichas." << endl;
+        }
       } else {
         enviarTudo(cliente, "ERRO comando desconhecido\n");
         break;
       }
     }
-    close(cliente);
+    fecharSocket(cliente);
   }
 }
 
@@ -730,8 +839,8 @@ void servirRede() {
 // a corrente inteira com elas e só então grava. Depois pede
 // os endereços que ele conhece e guarda na nossa lista.
 bool sincronizarComNo(string ip, int porta, int minhaPorta) {
-  int sock = conectarComPrazo(ip, porta, 3);
-  if (sock < 0) return false;
+  Socket sock = conectarComPrazo(ip, porta, 3);
+  if (sock == SOCKET_INVALIDO) return false;
   vector<Ficha> corrente = carregarCorrente();
   string hashPonta = corrente.empty() ? "0" : corrente.back().hash;
   enviarTudo(sock, "SINCRONIZAR " + to_string(corrente.size()) + " " +
@@ -754,7 +863,7 @@ bool sincronizarComNo(string ip, int porta, int minhaPorta) {
       cout << "As correntes divergiram: o outro nó não tem a mesma "
               "ficha na ponta. Sincronização recusada."
            << endl;
-      close(sock);
+      fecharSocket(sock);
       return false;
     } else {
       break;
@@ -764,7 +873,7 @@ bool sincronizarComNo(string ip, int porta, int minhaPorta) {
     cout << "A conexão caiu no meio da sincronização. "
             "Nada foi gravado."
          << endl;
-    close(sock);
+    fecharSocket(sock);
     return false;
   }
   if (!novas.empty()) {
@@ -776,7 +885,7 @@ bool sincronizarComNo(string ip, int porta, int minhaPorta) {
     if (!validarCorrente(completa, fichaQuebrada)) {
       cout << "Fichas recebidas não conferem (ficha " << fichaQuebrada
            << "). Nada foi gravado." << endl;
-      close(sock);
+      fecharSocket(sock);
       return false;
     }
     ofstream out("fichacoin.txt", ios::app);
@@ -809,7 +918,7 @@ bool sincronizarComNo(string ip, int porta, int minhaPorta) {
       break;
     }
   }
-  close(sock);
+  fecharSocket(sock);
   if (aprendidos > 0)
     cout << "Aprendi " << aprendidos
          << " endereço(s) de nós novos com ele." << endl;
@@ -858,6 +967,12 @@ void sincronizarRede() {
 }
 
 int main() {
+#ifdef _WIN32
+  // Console do Windows em UTF-8, pra acentos saírem certos
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+#endif
+  iniciarRede();
   vector<Ficha> corrente;
   const int LIMITE = 21000000;
 
@@ -976,8 +1091,11 @@ int main() {
 
     carteira.saldo -= valor;
     salvarCarteira(carteira, senha);
+    int anunciada = anunciarFicha(t, 0);
     cout << "Transferência feita e assinada! " << valor << " FCH para "
          << destino << endl;
+    if (anunciada > 0)
+      cout << "Anunciada a " << anunciada << " nó(s) da rede." << endl;
     cout << "Ficha " << t.id << " registrada na corrente, hash " << t.hash << endl;
     cout << "Novo saldo: " << carteira.saldo << " FCH" << endl;
     return 0;
@@ -1040,11 +1158,18 @@ int main() {
     carteira.saldo += recompensa;
     salvarCarteira(carteira, senha);
 
+    // Propagação ao vivo: anuncia a ficha pros nós conhecidos
+    int anunciada = anunciarFicha(f, 0);
+
     cout << "Criada ficha " << f.id << " as " << f.hora
          << " hash " << f.hash
          << " | +" << recompensa << " FCH"
          << " | Carteira: " << carteira.saldo << " FCH"
-         << (checkpoint ? " | checkpoint assinado" : "") << endl;
+         << (checkpoint ? " | checkpoint assinado" : "")
+         << (anunciada > 0
+                 ? " | anunciada a " + to_string(anunciada) + " nó(s)"
+                 : "")
+         << endl;
 
     this_thread::sleep_for(chrono::seconds(1)); // 1 ficha por segundo
   }
